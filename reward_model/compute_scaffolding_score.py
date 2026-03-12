@@ -207,12 +207,15 @@ def evaluate_preference_accuracy(
         json.dump(enriched_data, f, indent=2)
 
     # Update results yaml file
+    # Filename format: generations-{MODEL_SHORT}-{task_name}.json
+    # MODEL_SHORT may contain hyphens (e.g. "Qwen3-8B"), but task_name uses
+    # underscores, so rsplit('-', 1) correctly splits at the last hyphen.
     path = Path(args.data_path)
-    parts = path.stem.split('-')  # Split filename by '-'
-    model_name = parts[1]  # Extract model name
-    task_config_name = parts[2]  # Extract task config name
+    stem_without_prefix = path.stem[len("generations-"):]          # e.g. "Qwen3-8B-scaffolding_generation"
+    model_name, task_config_name = stem_without_prefix.rsplit('-', 1)  # ("Qwen3-8B", "scaffolding_generation")
 
-    results_yaml_file = "../results/" + f"results-{model_name}.yaml"
+    # Derive results dir from data_path so the script works regardless of cwd
+    results_yaml_file = path.parent / f"results-{model_name}.yaml"
     with open(results_yaml_file, 'r') as f:
         data = yaml.safe_load(f)
 

@@ -1,5 +1,6 @@
 import argparse
 import json
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 import yaml
 from typing import Dict, Any
@@ -47,6 +48,8 @@ def main():
                         help='Model arguments in key=value format')
     parser.add_argument('--output', type=str, default='results',
                         help='Output directory for results')
+    parser.add_argument('--concurrency', type=int, default=32,
+                        help='Number of concurrent requests sent to the vLLM server (default: 32)')
     parser.add_argument('--debug', action='store_true',
                       help='Enable debug logging')
     args = parser.parse_args()
@@ -77,26 +80,18 @@ def main():
         targets = []
         all_generations = []
 
-        # Process examples
-        for example in tqdm(task.get_test_examples(), desc=f"Evaluating {task_config.name}"):
-            # Prepare messages with few-shot examples if provided
-            messages = []
+        def process_example(indexed_example):
+            idx, example = indexed_example
             example["shots"] = task_config.few_shot_samples
-            # Get model response
             response = model.generate(
-                messages=messages,
+                messages=[],
                 system_prompt=task.get_system_prompt(example),
-                stop=task_config.stop
+                stop=task_config.stop,
             )
-            # Parse and store prediction
             prediction = task.parse_response(response)
-            predictions.append(prediction)
-            print(prediction)
-            formatted_ground_truth = task.format_ground_truth(example)
-            print(formatted_ground_truth)
-            targets.append(formatted_ground_truth)
-
-            if "pedagogy" in task_config.name or 'scaffolding' in task_config.name:
+            ground_truth = task.format_ground_truth(example)
+            generation = None
+            if "pedagogy" in task_config.name or "scaffolding" in task_config.name:
                 generation = {
                     "problem": example.get("question", ""),
                     "reference_solution": example.get("reference_solution", "N/A"),
@@ -105,6 +100,24 @@ def main():
                     "ground_truth_response": example.get("ground_truth_response", ""),
                     "generated_teacher_utterance": prediction,
                 }
+            return idx, prediction, ground_truth, generation
+
+        test_examples = list(enumerate(task.get_test_examples()))
+        results_map = {}
+
+        with ThreadPoolExecutor(max_workers=args.concurrency) as executor:
+            futures = {executor.submit(process_example, ie): ie[0] for ie in test_examples}
+            for future in tqdm(as_completed(futures), total=len(test_examples), desc=f"Evaluating {task_config.name}"):
+                idx, prediction, ground_truth, generation = future.result()
+                results_map[idx] = (prediction, ground_truth, generation)
+
+        for idx in range(len(test_examples)):
+            prediction, ground_truth, generation = results_map[idx]
+            predictions.append(prediction)
+            print(prediction)
+            print(ground_truth)
+            targets.append(ground_truth)
+            if generation is not None:
                 all_generations.append(generation)
 
         # Compute metrics

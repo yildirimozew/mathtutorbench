@@ -2,6 +2,7 @@ from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from typing import Dict, List, Optional, Union
 import jinja2
+import re
 import requests
 from tenacity import retry, stop_after_attempt, wait_exponential
 import google.generativeai as genai
@@ -93,6 +94,36 @@ class BaseLLMAPI(ABC):
 
         # print("Final formatted prompt: " + prompt)
         return prompt
+
+    def _strip_thinking(self, response: str, stop: Optional[List[str]] = None) -> str:
+        """Remove <think>...</think> block then apply stop tokens to remaining content.
+
+        In chat mode the thinking block is generated before the actual answer.
+        Stop tokens defined in task configs were designed for completion mode where
+        the model generates the answer directly.  Passing them to the chat API causes
+        them to fire inside the reasoning chain, truncating generation before the
+        answer is ever produced.  Instead we let the model finish naturally, strip
+        the thinking block, then enforce stop tokens on the clean text.
+        """
+        # Complete think block
+        text = re.sub(r'<think>.*?</think>', '', response, flags=re.DOTALL)
+        # Partial think block (cut off by max_tokens before </think> was emitted)
+        text = re.sub(r'<think>.*$', '', text, flags=re.DOTALL)
+        text = text.strip()
+
+        # In chat mode the model sometimes echoes the role prefix from the
+        # completion-style prompt endings like "Teacher (maximum two sentences):"
+        # or "Teacher:".  Strip it so stop-token logic doesn't wipe the answer.
+        text = re.sub(r'^Teacher\s*\([^)]*\)\s*:\s*', '', text)
+        text = re.sub(r'^Teacher\s*:\s*', '', text)
+        text = text.strip()
+
+        if stop:
+            for token in stop:
+                idx = text.find(token)
+                if idx != -1:
+                    text = text[:idx]
+        return text.strip()
 
     def _format_chat_messages(self, system_prompt: str, messages: List[Dict]) -> List[Dict]:
         """Format messages for chat completions"""
@@ -192,18 +223,22 @@ class CompletionAPI(BaseLLMAPI):
             # print(messages)
             print(messages[0]["content"])
             print("========================(Prompt-chat-end)======================================")
+            # Do NOT pass stop tokens to the API in chat mode: the model generates
+            # a <think>...</think> block before the answer, and stop tokens like
+            # "\n" or "\n\n" fire inside the reasoning chain, truncating generation
+            # before the actual answer is produced.  We strip thinking and apply
+            # stop tokens ourselves below.
             response = self.client.chat.completions.create(
                 model=self.config.model,
                 messages=messages,
                 temperature=self.config.temperature,
                 max_tokens=self.config.max_tokens,
-                stop=stop
             )
-            completion = response.choices[0].message.content
+            raw = response.choices[0].message.content
+            completion = self._strip_thinking(raw, stop)
             print("===========================(Response-chat-start)===================================")
             print(completion)
             print("===========================(Response-chat-end)===================================")
-            # print("Received chat response: " + completion)
             return completion
         except Exception as e:
             print("Error in chat request: " + str(e))
